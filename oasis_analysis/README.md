@@ -1,7 +1,7 @@
 # OASIS-3 cohort analysis
 
 This folder contains the downstream OASIS-3 cohort preparation, demographic
-baseline and morphometric model. It is part of the parent `radiomics` project, but keeps its
+baseline, morphometric model, radiomics model and combined imaging model. It is part of the parent `radiomics` project, but keeps its
 scripts, environment, inputs, logs, and outputs isolated from the acquisition
 and feature-extraction pipeline.
 
@@ -22,7 +22,11 @@ The workflow currently performs these steps:
 4. `morphological_model.py` performs nested, subject-grouped model selection
    and evaluation using the original measurements, refitting all preprocessing
    inside each training split.
-5. `compare_models.py` compares two models' out-of-fold predictions on the same
+5. `radiomics_model.py` applies the same cohort selection and nested evaluation
+   to intensity and texture measurements.
+6. `combined_model.py` blends the probabilities of independent radiomic and
+   morphometric classifiers, with the blend selected inside the training folds.
+7. `compare_models.py` compares two models' out-of-fold predictions on the same
    participants with DeLong's paired test and a paired bootstrap.
 
 The input used for the copied analysis is `input/radiomics_sessions.csv`. The
@@ -39,6 +43,8 @@ oasis_analysis/
 ├── demographic_baseline.py
 ├── prepare_morphological_features.py
 ├── morphological_model.py
+├── radiomics_model.py
+├── combined_model.py
 ├── compare_models.py
 ├── requirements.txt
 ├── input/
@@ -294,6 +300,127 @@ python oasis_analysis/cli.py run morphological_model -- \
   --extended-data --adjust-age-sex --include-demographics \
   --fold-assignments output/demographic_baseline/fold_assignments.csv
 ```
+
+## Radiomics model
+
+Run the model on the wide, labeled session CSV. The default is
+`input/clinical_radiomics.csv`; the command also recognizes the local name
+`input/clinical_radiomic.csv` when the default is absent.
+
+```bash
+python3 oasis_analysis/cli.py run radiomics_model -- \
+  --input input/clinical_radiomic.csv \
+  --fold-assignments output/demographic_baseline/fold_assignments.csv
+```
+
+The model applies the existing CN/AD cohort rules to the session table,
+including the optional `training_eligible` flag. It requires
+`subject_id`, `session_id`, `supervised_label` and `clinical_mri_gap_days`.
+Predictors are the original PyRadiomics first-order and texture families
+(`firstorder`, `glcm`, `glrlm`, `glszm`, `gldm`, `ngtdm`). Shape,
+mask volumes, FreeSurfer measurements and demographics are excluded.
+Within each inner and outer training split, the pipeline imputes missing
+values with training medians, removes features constant after imputation
+(including entirely missing training features), and fits z-score scaling.
+
+Correlation filtering is disabled by default. To measure the effect of removing
+redundant predictors, repeat the run with the same input, fold assignments and
+classifier options, adding `--filter-correlations` for the 0.95 threshold or
+`--filter-correlations 0.90` to set it explicitly. After imputation and constant-feature removal,
+the optional filter processes columns in their CSV order. It drops later
+predictors with absolute Spearman correlation at or above the threshold with a
+retained predictor. This includes positive and negative correlations. It fits
+a fresh mask in each inner and outer training split, before scaling. The run
+configuration records the retained predictors and each removed predictor's
+representative and training-fold correlation.
+
+Use `--feature-families firstorder` for intensity alone or
+`--feature-families glcm glrlm glszm gldm ngtdm` for texture alone. The
+family restriction sets the candidate columns before fitted preprocessing,
+including the optional correlation filter. Omitting the flag uses all six families.
+
+By default, intensity and texture predictors come from the hippocampus,
+amygdala, entorhinal cortex, and parahippocampal cortex. The hippocampal block
+includes the bilateral summaries present in the source CSV. The feature
+manifest and execution log record the candidate predictors by region. Use
+`--all-rois` to reproduce the evaluation on all available regions.
+
+The radiomics and morphological models share classifier grids, nested
+subject-grouped CV and metric implementation. Defaults are Elastic Net with
+five outer and three inner folds, ROC-AUC for model selection, seed 42, and a
+decision threshold of 0.5. The same SVM, Random Forest and XGBoost options
+are available. Use `--fold-assignments` for paired comparisons. The file
+must match the selected subject/session pairs, and labels are checked when
+the file includes them.
+
+Use `--tune-elasticnet` to search 45 combinations of `C` and `l1_ratio` in
+each outer fold's inner CV. The expanded grid searches
+`C ∈ {0.003, 0.01, 0.03, 0.05, 0.1, 0.2, 0.4, 0.7, 1.0}` and
+`l1_ratio ∈ {0.1, 0.25, 0.5, 0.75, 0.9}`. The outer validation rows are
+held out from parameter selection. Without the flag, the model uses the
+standard grid shared with the morphological model.
+
+Use `--classifier ridge` for balanced logistic regression with pure L2
+regularization. The inner search tunes `C` over 11 values from 0.0001 to 10,
+using the same preprocessing, folds and ROC-AUC objective as Elastic Net.
+
+Each command creates a separate run directory under `output/radiomics_model/`
+(or under the supplied `--output-dir`). It contains:
+
+- `run.log` and `execution.json` with progress, status and errors.
+- `cohort.csv`, `excluded_sessions.csv`, and `feature_manifest.csv` with the
+  selected and excluded sessions, exclusion reasons, and input predictors.
+- `fold_assignments.csv`, `inner_fold_assignments.csv`, per-fold search results,
+  validation predictions and fitted pipelines. Inner assignments list each
+  outer training participant's inner validation fold.
+- `run_config.json` with input hashes, the classifier grid, selected parameters
+  and each outer fold's fitted preprocessing.
+- `oof_predictions.csv`, `fold_metrics.csv`, `metrics.json`, and the same
+  calibration, ROC/precision-recall, and confusion matrix artifacts as for the
+  morphological model. ROC-AUC includes the same stratified bootstrap 95% CI.
+
+## Combined radiomics and morphology model
+
+Provide the wide radiomic session CSV and a filtered CN/AD CSV with the
+original FreeSurfer volumes, thicknesses and eTIV in the extended schema.
+The command selects the eligible radiomic cohort, then requires an exact
+one-to-one match with the morphology table on `subject_id` and `session_id`,
+with identical CN/AD labels. If the cohorts differ, it records unmatched or
+conflicting pairs in `modality_join.csv` and stops. For a comparison on a common
+subset, prepare both cohorts and their shared assignments explicitly.
+
+```bash
+python3 oasis_analysis/cli.py run combined_model -- \
+  --radiomics-input input/clinical_radiomic.csv \
+  --morphology-input output/morphological_model/reference_2026-10-28_clinical_morpho_1/cohort/clinical_morpho_1_cn_ad_extended_input.csv \
+  --fold-assignments output/demographic_baseline/fold_assignments.csv
+```
+
+The radiomic block uses the four target regions, with training-median
+imputation, constant-feature removal and z-score scaling. The morphological
+block uses the extended FreeSurfer measures and bilateral asymmetries, with
+volume residuals fitted against eTIV on CN training rows and training-fold
+z-score scaling. Each branch is refitted within every inner and outer
+training split from original measurements. The default is **late fusion** with
+two Elastic Net classifiers. Within each outer training fold, the two
+classifiers are tuned separately by inner ROC-AUC. Their selected settings
+are refitted on each inner training split to produce predictions for its
+held-out participants. The blend selects the radiomics probability weight
+from 0 to 1 in steps of 0.1 by mean inner-fold ROC-AUC, with exact ties favoring
+the lower radiomics weight. The morphology weight is the complement. Weight 0
+uses only the morphology probability. Both base classifiers are then applied
+to the untouched outer fold using their outer-training fits.
+
+Use `--fusion early` for the earlier single-classifier approach, which
+concatenates the two preprocessed blocks. Its inner search jointly selects
+classifier parameters and a morphology feature multiplier from {1, 2, 4}.
+
+Each execution gets its own directory under `output/combined_model/`. It
+records both input hashes, the cohort join audit, fold assignments, inner
+searches, fitted branch parameters, fold models and the same OOF predictions,
+metrics and plots as the standalone imaging models. Late fusion also records
+the separate branch searches, the inner predictions used to select each blend,
+and both component probabilities beside the final held-out probability.
 
 ## Paired model comparison
 

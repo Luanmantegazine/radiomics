@@ -20,7 +20,7 @@ def discover_scripts(project_root: Path = PROJECT_ROOT) -> dict[str, Path]:
     scripts: dict[str, Path] = {}
     for path in sorted(root.glob("*.py")):
         resolved = path.resolve()
-        if path.name in NON_SCRIPT_MODULES or not path.is_file():
+        if path.name.startswith("_") or path.name in NON_SCRIPT_MODULES or not path.is_file():
             continue
         if resolved.parent != root:
             continue
